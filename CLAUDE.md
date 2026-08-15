@@ -79,16 +79,18 @@ separate subsystems on this board, just different `LED_FLAG_*` values on the
 same chain (`LED_FLAG_MODIFIER`=1, `LED_FLAG_UNDERGLOW`=2, `LED_FLAG_KEYLIGHT`=4,
 confirmed from `quantum/rgb_matrix/rgb_matrix_types.h`). All of
 `RGB_MATRIX_ENABLE`, the driver, LED count, and split config come from
-`keyboards/boardsource/lulu/info.json`/`rp2040/keyboard.json` — no `rules.mk`/
-`config.h` changes needed to enable it.
+`keyboards/boardsource/lulu/info.json`/`rp2040/keyboard.json` — enabling it
+needs no `rules.mk`/`config.h` changes (the keymap `config.h` that now exists
+is for other things, see below).
 
-Current design: **whole-board solid color, one per layer**, replacing the old
-KMK setup's static purple/cyan border-accent pattern (which had zero layer
+Current design: **per-layer wash with a typing ripple on top**, replacing the
+old KMK setup's static purple/cyan border-accent pattern (which had zero layer
 reactivity). Implemented via `rgb_matrix_indicators_advanced_user()` in
 `keymap.c` — confirmed from `quantum/rgb_matrix/rgb_matrix.c` that this runs
 *after* whichever base effect is active and unconditionally overwrites every
 LED's color, so no `RGB_MATRIX_CUSTOM_USER`/forced base effect is needed for a
-fully custom static look.
+fully custom look. Its return value is **discarded** by the caller
+(`rgb_matrix.c`), so `true` vs `false` there means nothing.
 
 - Base layer: blush pink `rgb(255, 190, 200)` / `#FFBEC8`
 - Fn layer: terracotta `rgb(205, 110, 80)` / `#CD6E50`
@@ -97,6 +99,38 @@ fully custom static look.
   pure saturated yellow.
 - No runtime RGB controls (toggle/brightness/effect-cycle) bound anywhere —
   deliberate choice, matches the old KMK setup's near-total lack of controls.
+
+### Typing ripple
+
+Each keypress sends a ring outward from that key, brightening the wash toward
+white (never shifting hue — blush is already `r=255`, so a hue shift would read
+as a color change instead of a pulse) and fading over 600ms.
+
+Hit data comes from QMK's own `g_last_hit_tracker` (8 slots of x/y/tick-in-ms),
+enabled by `#define RGB_MATRIX_KEYPRESSES` alone in the keymap `config.h`. That
+one define derives `RGB_MATRIX_KEYREACTIVE_ENABLED` (`rgb_matrix_types.h`)
+**without** compiling in any of the stock reactive animations — we use none of
+them. The stock `SPLASH`/`TYPING_HEATMAP` effects were deliberately rejected:
+they render over a dark background instead of the pastel wash.
+
+⚠️ Ripples are **per half, by design.** `rgb_matrix_handle_key_event()`'s
+`if (!is_keyboard_master()) return;` sits inside `#ifndef RGB_MATRIX_SPLIT`, so
+on this board it compiles out and *each half tracks its own key events locally*
+— which is why reactivity needs no split sync at all. The flip side is that
+neither half knows the other's hits, so a ring stops at the gap rather than
+crossing it. This looks natural given the physical separation. If cross-half
+ripples are ever wanted, the fix is a user RPC broadcasting hit coordinates.
+
+### ⚠️ `SPLIT_LAYER_STATE_ENABLE` — fixed, don't remove it
+
+The layer-state sync in `quantum/split_common/transactions.c` is compiled out
+unless `SPLIT_LAYER_STATE_ENABLE` is defined, and it is **not** on by default
+for this board. Without it the slave half's `layer_state` stays 0 forever, so
+the per-layer wash only recolored the half that happened to have USB in it —
+hold `MO(1)` and the other half stayed blush pink. This was a real latent bug
+that went unnoticed because it was only ever verified on the master half.
+Now defined in the keymap `config.h`. Symptom if it regresses: the two halves
+disagree about color while FN is held.
 
 ## OLED
 
@@ -133,8 +167,54 @@ Peg setup, so this is original art, not a port):
 - Master: `=====` rule, blank, `BASE`/`FN` (leading space), blinking `_`
   cursor row (~500ms via `timer_elapsed`), blank, `=====` rule.
 - Slave: `=====`, blank, ` SYS `, `  OK `, blank, `=====` — static.
-- OLED goes dark after ~60s of no keypresses (`OLED_TIMEOUT`, QMK default,
-  not configured/disabled here) — normal, not a bug.
+
+`oled_task()` calls `oled_set_cursor(0, 0)` before every `oled_task_kb()`
+(`drivers/oled/oled_driver.c`), which is why the readout can just write six
+`oled_write_ln_P()` lines in a row without repositioning and not drift down the
+16-line panel across calls.
+
+### Idle screensaver
+
+Three states, driven by `last_input_activity_elapsed()`:
+
+- `< 60s` → the CRT readout above.
+- `60s – 5min` → **Matrix-style character rain**. Columns 1–4 only (column 0
+  stays empty for the same bezel reason as the readout), mixed fall speeds, a
+  5-cell trail, head glyph drawn with `invert=true` to read as the bright
+  leading character. Only the three changed cells per column are redrawn each
+  ~110ms step, so I2C traffic stays proportional to the animation rather than
+  to the panel.
+- `> 5min` → `oled_off()`.
+
+Two driver gotchas this depends on, both load-bearing:
+
+1. `oled_off()` only blanks the panel — **`oled_task_user()` keeps being
+   called**, so the sleep state must early-return rather than assume rendering
+   stopped.
+2. `OLED_TIMEOUT` is now **0** (keymap `config.h`) so the driver's own 60s
+   auto-off stays out of the way. That *also* compiles out the automatic
+   `oled_on()` wake in `quantum/keyboard.c`, so `keymap.c` calls `oled_on()`
+   itself when returning to the readout. Remove that call and the panel never
+   comes back after sleeping.
+
+Both panels change state together because `SPLIT_ACTIVITY_ENABLE` (keymap
+`config.h`) syncs activity timestamps to the slave. Without it each half sees
+only its own local key activity and the two screensavers drift apart depending
+on which half you were typing on.
+
+## Keymap `config.h`
+
+`keymaps/default_keymap/config.h` is new and holds four defines, none of which
+are optional — each one is load-bearing for a feature above:
+
+| Define | Why |
+|---|---|
+| `SPLIT_LAYER_STATE_ENABLE` | slave needs `layer_state` for the wash (bug fix) |
+| `SPLIT_ACTIVITY_ENABLE` | slave needs idle time for the screensaver |
+| `RGB_MATRIX_KEYPRESSES` | fills `g_last_hit_tracker` for the ripple |
+| `OLED_TIMEOUT 0` | `keymap.c` owns OLED blanking |
+
+`rules.mk` was **not** touched — no new QMK features are enabled there.
 
 ## Keymap layout
 
@@ -163,6 +243,30 @@ currently does nothing observable.
 
 ## Known-good state
 
-As of the last session: keymap, RGB, and OLED all confirmed working on real
-hardware, USB pluggable into either half (handedness fixed), both halves on
-matching firmware. Nothing pending.
+Keymap, RGB, and OLED confirmed working on real hardware, USB pluggable into
+either half (handedness fixed), both halves on matching firmware.
+
+⚠️ **Pending hardware verification.** The typing ripple, the idle screensaver,
+and the `SPLIT_LAYER_STATE_ENABLE` fix compile clean but have **not** been
+flashed or tested on the physical board yet. What to check, in order — item 2
+is the one that was silently broken before, and item 4 is where any
+master-only assumption will surface:
+
+1. Type on each half → ripples appear on *that* half. Rings stopping at the
+   gap is expected, not a defect.
+2. Hold `MO(1)` → **both** halves turn terracotta (previously only the USB half
+   changed).
+3. Idle 60s → both panels rain, in step. Idle 5min → both dark. Tap a key →
+   readout returns immediately on both.
+4. Move USB to the other half and repeat 1–3.
+
+Also watch for typing latency or dropped keys. There is no custom split RPC in
+play, so that would point at the two newly-enabled stock sync transactions
+rather than at `keymap.c`.
+
+### Rejected during this design (don't re-propose without being asked)
+
+- **Caps Word** — user prefers Shift+letter and explicitly dropped it.
+- **Layer lock + status LED** — explicitly dropped. It was the only state with
+  no stock split channel, so dropping it removed the need for a custom user
+  RPC entirely. Reintroducing it means reintroducing that transport.
